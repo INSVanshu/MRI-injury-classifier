@@ -1,120 +1,74 @@
-# src/dataset.py
-# PyTorch Dataset class for Stanford MRNet
+"""PyTorch Dataset for the Stanford MRNet knee MRI data (best slice per exam)."""
+
+import csv
+from pathlib import Path
+from typing import Callable, Optional, Tuple
 
 import numpy as np
-import pandas as pd
 import torch
 from torch.utils.data import Dataset
-from pathlib import Path
-from typing import Tuple, Optional
-from src.transforms import zscore_normalize, to_rgb
 
 
 class MRNetDataset(Dataset):
-    """
-    PyTorch Dataset for the Stanford MRNet knee MRI dataset.
-
-    Each exam is a 3D volume: (num_slices, H, W)
-    Strategy: extract the single most informative slice
-    (the one with maximum intensity variance — likely
-    the slice closest to the injury site).
-
-    Args:
-        data_dir   : Path to data/raw/
-        split      : 'train' or 'valid'
-        plane      : 'sagittal', 'coronal', or 'axial'
-        label_type : 'abnormal', 'acl', or 'meniscus'
-        transform  : torchvision transforms to apply
-    """
+    """Loads one MRI exam, picks its highest-variance slice, returns a 3-channel tensor."""
 
     def __init__(
         self,
         data_dir: str,
-        split: str = 'train',
-        plane: str = 'sagittal',
-        label_type: str = 'acl',
-        transform=None,
-    ):
-        self.data_dir   = Path(data_dir)
-        self.split      = split
-        self.plane      = plane
-        self.label_type = label_type
-        self.transform  = transform
+        split: str = "train",
+        plane: str = "sagittal",
+        label_type: str = "acl",
+        transform: Optional[Callable] = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.image_dir = self.data_dir / split / plane
+        self.transform = transform
 
-        # Load labels
-        label_path = self.data_dir / 'labels' / f'{split}-{label_type}.csv'
-        self.labels_df = pd.read_csv(
-            label_path, header=None, names=['id', 'label']
-        )
+        csv_path = self.data_dir / f"{split}-{label_type}.csv"
+        if not csv_path.exists():
+            raise FileNotFoundError(f"Label file not found: {csv_path}")
 
-        print(f"[MRNetDataset] {split} | plane={plane} | "
-              f"label={label_type} | n={len(self.labels_df)}")
+        self.ids: list[int] = []
+        self.labels: list[float] = []
+        with open(csv_path, newline="") as f:  # no header row
+            for row in csv.reader(f):
+                if row:
+                    self.ids.append(int(row[0]))
+                    self.labels.append(float(row[1]))
 
     def __len__(self) -> int:
-        return len(self.labels_df)
+        return len(self.ids)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        row      = self.labels_df.iloc[idx]
-        exam_id  = int(row['id'])
-        label    = int(row['label'])
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, float]:
+        path = self.image_dir / f"{self.ids[idx]:04d}.npy"
+        if not path.exists():
+            raise FileNotFoundError(f"Volume not found: {path}")
 
-        # Load volume: shape (num_slices, H, W)
-        vol_path = (self.data_dir / self.split /
-                    self.plane / f'{exam_id:0>4}.npy')
-        volume   = np.load(vol_path)                # (S, H, W)
+        volume = np.load(path).astype(np.float32)  # (slices, H, W)
 
-        # Z-score normalize the full volume
-        volume = zscore_normalize(volume)
+        # z-score normalise the whole volume
+        std = volume.std()
+        volume = (volume - volume.mean()) / std if std > 0 else volume - volume.mean()
 
-        # Select most informative slice
-        slice_2d = self._select_slice(volume)       # (H, W)
+        # pick the slice with the highest variance
+        best = int(np.argmax(volume.reshape(volume.shape[0], -1).var(axis=1)))
+        slice_2d = volume[best]
 
-        # Convert to uint8 for torchvision transforms
-        slice_2d = self._to_uint8(slice_2d)         # (H, W) uint8
-
-        # Convert grayscale → RGB: (H, W) → (H, W, 3)
-        slice_rgb = np.stack([slice_2d] * 3, axis=-1)
-
-        # Apply transforms
-        if self.transform:
-            tensor = self.transform(slice_rgb)      # (3, 224, 224)
+        # scale to uint8, then repeat to 3 channels for ResNet
+        lo, hi = slice_2d.min(), slice_2d.max()
+        if hi == lo:
+            slice_u8 = np.zeros_like(slice_2d, dtype=np.uint8)
         else:
-            tensor = torch.from_numpy(
-                slice_rgb.transpose(2, 0, 1)
-            ).float()
+            slice_u8 = ((slice_2d - lo) / (hi - lo) * 255).astype(np.uint8)
+        rgb = np.stack([slice_u8] * 3, axis=0)  # (3, H, W)
 
-        label_tensor = torch.tensor(label, dtype=torch.float32)
-        return tensor, label_tensor
+        tensor = torch.from_numpy(rgb).float() / 255.0
+        if self.transform is not None:
+            tensor = self.transform(tensor)
+        return tensor, self.labels[idx]
 
-    def _select_slice(self, volume: np.ndarray) -> np.ndarray:
-        """
-        Select the slice with the highest variance.
-        High variance slices contain more structural detail
-        and are most likely to show injury regions.
-        """
-        variances = [volume[i].var() for i in range(volume.shape[0])]
-        best_idx  = int(np.argmax(variances))
-        return volume[best_idx]
-
-    def _to_uint8(self, slice_2d: np.ndarray) -> np.ndarray:
-        """
-        Scale normalized float slice to uint8 [0, 255].
-        Required for torchvision PIL transforms.
-        """
-        s_min, s_max = slice_2d.min(), slice_2d.max()
-        if s_max - s_min == 0:
-            return np.zeros_like(slice_2d, dtype=np.uint8)
-        scaled = (slice_2d - s_min) / (s_max - s_min) * 255
-        return scaled.astype(np.uint8)
-
-    def get_class_weights(self) -> torch.Tensor:
-        """
-        Compute class weights to handle class imbalance.
-        Used with BCEWithLogitsLoss pos_weight parameter.
-        """
-        n_pos = self.labels_df['label'].sum()
-        n_neg = len(self.labels_df) - n_pos
-        weight = torch.tensor([n_neg / n_pos], dtype=torch.float32)
-        print(f"  pos_weight = {weight.item():.2f} "
-              f"(neg={int(n_neg)}, pos={int(n_pos)})")
-        return weight
+    def get_pos_weight(self) -> float:
+        """n_neg / n_pos, for BCEWithLogitsLoss(pos_weight=...)."""
+        n_pos = sum(1 for y in self.labels if y == 1.0)
+        n_neg = len(self.labels) - n_pos
+        return float(n_neg / n_pos) if n_pos > 0 else 1.0
